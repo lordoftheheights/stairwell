@@ -1,62 +1,57 @@
-# Diagnostics: FFprobe, Hex Headers, and Signature Scanning
+# Diagnostics: FFprobe, Hex Headers, and Binary Scanning
 
-## 1. Standard FFprobe Check
+## 1. Standard FFprobe + Decode Check
 
-```powershell
+```bash
 ffprobe -v error -print_format json -show_format -show_streams "<input>"
+ffmpeg -v error -i "<input>" -t 30 -f null -
 ```
 
-- **Valid output:** Inspect `codec_name`, `width`/`height`, `r_frame_rate` vs `avg_frame_rate`, `start_time`, `duration`, and `nb_frames`.
-- **`moov atom not found`:** Container `moov` metadata was never written or is missing. Proceed to `mp4-mov-untrunc.md`.
-- **`Invalid data found when processing input`:** Header is missing, overwritten, or non-standard. Proceed to Step 2 below.
+- **Valid `ffprobe` + decode errors:** Container is readable; inspect whether errors are non-monotonic DTS or H.264/HEVC CABAC macroblock corruption (see `ffmpeg-fallback.md` / `mkv-recovery.md`).
+- **`moov atom not found`:** MP4/MOV `moov` metadata is missing. Proceed to `mp4-mov-untrunc.md`.
+- **`Invalid data found when processing input`:** Header is missing, overwritten, or mislabeled. Proceed to §2.
 
-## 2. First-128-Byte Hex Inspection (PowerShell)
+## 2. Primary Cross-Platform Binary Scan (`probe_scan.mjs`)
 
+Use `scripts/probe_scan.mjs` (Node.js stdlib, streams 16 MiB chunks via native `Buffer.indexOf()` so multi-GB files finish in seconds):
+
+```bash
+node <skill-dir>/scripts/probe_scan.mjs "<input>" [--hash]
+```
+
+It reports:
+- `hex64` — first 64 bytes
+- `signatures` — full-file counts & first offsets for `ftyp`, `moov`, `mdat`, `moof`, `RIFF`, `AVI `, `movi`, `00dc`, `01wb`, `JFIF`, `EBML` (`1A 45 DF A3`), `MKV_CLUSTER` (`1F 43 B6 75`)
+- `mp4_contiguity` — whether `ftyp + mdat` lands directly on `moov` (`contiguous_mp4s == 0` with `total_ftyps > 1` flags a cluster-interleaved carve)
+- `zero_samples` — 16-byte samples at 10 MiB–3000 MiB to detect sparse/zero-padded tails (use `-range` in `untrunc`)
+- `sha256` (with `--hash`) — deduplicate multi-file batches before encoding
+
+## 3. Header Signature Reference
+
+| Format / Pattern | Hex / ASCII Signature | Notes |
+|---|---|---|
+| **MP4 / MOV** | `.. .. .. .. 66 74 79 70` (`ftyp` at +4) | Standard ISO BMFF |
+| **AVI** | `52 49 46 46 .. .. .. .. 41 56 49 20` (`RIFF....AVI `) | Standard RIFF AVI |
+| **MKV / WebM (EBML)** | `1A 45 DF A3` (at offset 0) | EBML container header |
+| **MKV Cluster** | `1F 43 B6 75` | Media block cluster inside Segment |
+| **Raw H.264 AVCC NALs** | `00 00 00 xx` + `67` (SPS) / `68` (PPS) / `65` (IDR) / `06` (SEI) | Often appears right after overwritten first sector (`0x40`–`0x100`) |
+| **Carved / Mislabeled** | Non-container bytes at 0 + `00dc`/`01wb` or `ftyp`/`moov` deeper | Route to `avi-and-carved-recovery.md` or `untrunc -sm -s` |
+
+## 4. Fallbacks Without Node.js
+
+Avoid converting multi-hundred-MB binary files to ASCII strings in PowerShell; use chunked byte scans or Bash tools:
+
+### Bash
+```bash
+xxd -l 64 "<input>"
+sha256sum "<input>"
+grep -aob -m 5 -E "ftyp|moov|mdat|RIFF|00dc|01wb|JFIF" "<input>"
+```
+
+### PowerShell
 ```powershell
+Get-FileHash -LiteralPath "<input>" -Algorithm SHA256
 $fs = [System.IO.File]::OpenRead("<input>")
-$buf = New-Object byte[] 128
-$null = $fs.Read($buf, 0, 128)
-$fs.Close()
+$buf = New-Object byte[] 64; $null = $fs.Read($buf, 0, 64); $fs.Close()
 ($buf | ForEach-Object { $_.ToString("X2") }) -join " "
 ```
-
-### Common Header Signatures
-- **MP4/MOV:** `.. .. .. .. 66 74 79 70` (`ftyp` at offset 4).
-- **AVI:** `52 49 46 46 .. .. .. .. 41 56 49 20` (`RIFF....AVI `).
-- **Headerless H.264 AVCC:** Repeated 4-byte big-endian lengths followed by NAL headers (`0x65` IDR, `0x67` SPS, `0x68` PPS, `0x06` SEI, `0x41` slice), e.g. `00 00 00 04 68 ...`.
-- **Overwritten first sector:** Non-container bytes at offset 0 (e.g. NTFS/FILETIME metadata) followed by valid NAL/audio frames at offset `0x40`–`0x100`.
-
-## 3. Signature Scan (First 10–50 MB)
-
-When offset 0 has no container header, scan for embedded chunk or atom markers:
-
-```powershell
-$fs = [System.IO.File]::OpenRead("<input>")
-$buf = New-Object byte[] (10MB)
-$n = $fs.Read($buf, 0, $buf.Length)
-$fs.Close()
-$text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
-foreach ($sig in @("ftyp","moov","mdat","moof","RIFF","AVI ","movi","00dc","00db","01wb","JFIF")) {
-    $idx = $text.IndexOf($sig)
-    if ($idx -ge 0) { "$sig at offset $idx (0x$($idx.ToString('X')))" }
-}
-```
-
-## 4. Zero-Padding / Sparse Allocation Check
-
-If a file is multi-gigabyte but recovery tools match only a small percentage of bytes, sample offsets to find where real data ends:
-
-```powershell
-$fs = [System.IO.File]::OpenRead("<input>")
-foreach ($mb in @(10, 100, 200, 500, 1000, 3000)) {
-    if ($mb * 1MB -lt $fs.Length) {
-        $null = $fs.Seek($mb * 1MB, 'Begin')
-        $b = New-Object byte[] 16
-        $null = $fs.Read($b, 0, 16)
-        "${mb}MB: " + (($b | ForEach-Object { $_.ToString("X2") }) -join " ")
-    }
-}
-$fs.Close()
-```
-
-If trailing regions are all `00`, use `-range <start>:<end>` in `untrunc` to bound the scan to the populated region.
